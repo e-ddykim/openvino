@@ -983,3 +983,132 @@ TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalse1DFuses) {
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
+
+// N1: gamma that expands the normalized axis makes the matched output larger than the
+// normalization input. RMS preserves the input shape, so the affine Gamma must not be
+// absorbed: the inner (gamma-less) RMS is still formed, but the Multiply stays outside.
+// Last axis: x {2,1}, gamma {4} -> output {2,4}.
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisGammaExpandsNormalizedAxisNotAbsorbed) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 1});
+        auto square = std::make_shared<ov::op::v1::Multiply>(input, input);
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(
+            square, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
+        auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+        auto sqrt = std::make_shared<ov::op::v0::Sqrt>(add_eps);
+        auto normalized = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, {1.f, 2.f, 3.f, 4.f});
+        auto output = std::make_shared<ov::op::v1::Multiply>(normalized, gamma);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+        manager.register_pass<RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 1});
+        auto rms = std::make_shared<ov::op::internal::RMS>(input, 1e-5f, ov::element::f32);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, {1.f, 2.f, 3.f, 4.f});
+        auto output = std::make_shared<ov::op::v1::Multiply>(rms, gamma);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+    }
+}
+
+// N1 feature axis: x {1,1,2,2}, gamma {3,1,1} -> output {1,3,2,2}. Same expectation:
+// inner RMS formed, per-channel Multiply stays outside.
+TEST_F(TransformationTestsF, RMSNormFusionFeatureAxisGammaExpandsNormalizedAxisNotAbsorbed) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 2, 2});
+        auto square = std::make_shared<ov::op::v1::Multiply>(input, input);
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(
+            square, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), true);
+        auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+        auto sqrt = std::make_shared<ov::op::v0::Sqrt>(add_eps);
+        auto normalized = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{3, 1, 1}, {1.f, 2.f, 3.f});
+        auto output = std::make_shared<ov::op::v1::Multiply>(normalized, gamma);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+        manager.register_pass<RMSFusion>(false, true, true);
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 2, 2});
+        auto rms = std::make_shared<ov::op::internal::RMS>(input, 1e-5f, ov::element::f32);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{3, 1, 1}, {1.f, 2.f, 3.f});
+        auto output = std::make_shared<ov::op::v1::Multiply>(rms, gamma);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+    }
+}
+
+// N2: a rank-raising elementwise consumer must not fuse: the whole chain stays decomposed so
+// GPU cannot absorb it as a post-op with the lower-rank RMS layout.
+// x {1,2,2,64}, gamma {1,1,1,1,64} -> output {1,1,2,2,64}.
+TEST_F(TransformationTestsF, RMSNormFusionRankExpandingGammaNotFused) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 2, 64});
+    auto square = std::make_shared<ov::op::v1::Multiply>(input, input);
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(
+        square, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
+    auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+    auto sqrt = std::make_shared<ov::op::v0::Sqrt>(add_eps);
+    auto normalized = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+    auto gamma = ov::op::v0::Constant::create(
+        ov::element::f32, ov::Shape{1, 1, 1, 1, 64}, std::vector<float>(64, 1.f));
+    auto output = std::make_shared<ov::op::v1::Multiply>(normalized, gamma);
+
+    model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+    model_ref = model->clone();
+    manager.register_pass<RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
+}
+
+// C1: a lower-rank denominator that right-aligns with a trailing 1 is a valid row-wise
+// broadcast and must still fuse. x {1,1024}, ReduceMean(last, keep_dims=false) -> {1}.
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisLowerRankDenomFuses) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1024});
+        auto square = std::make_shared<ov::op::v1::Multiply>(input, input);
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(
+            square, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), false);
+        auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+        auto sqrt = std::make_shared<ov::op::v0::Sqrt>(add_eps);
+        auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+        manager.register_pass<RMSFusion>(false, true, true);
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1024});
+        auto rms = std::make_shared<ov::op::internal::RMS>(input, 1e-5f, ov::element::f32);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+// C1: lower-rank denominator restored by a Reshape ({1,2} -> {2,1} for x {1,2,1024}) is
+// row-wise and must fuse.
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisLowerRankReshapedDenomFuses) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 1024});
+        auto square = std::make_shared<ov::op::v1::Multiply>(input, input);
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(
+            square, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), false);
+        auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(
+            add_eps, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, 1}), false);
+        auto sqrt = std::make_shared<ov::op::v0::Sqrt>(reshape);
+        auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+        manager.register_pass<RMSFusion>(false, true, true);
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 1024});
+        auto rms = std::make_shared<ov::op::internal::RMS>(input, 1e-5f, ov::element::f32);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}

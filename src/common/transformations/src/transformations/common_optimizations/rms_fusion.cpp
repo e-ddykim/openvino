@@ -19,6 +19,7 @@
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/util/binary_elementwise_arithmetic.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -48,26 +49,35 @@ bool is_valid_last_axis_denom(const ov::PartialShape& x_shape,
         return false;
     }
 
-    if (rank == 1) {
-        return denom_shape.size() == 0 || (denom_shape.size() == 1 && denom_shape[0] == 1);
-    }
-
-    if (denom_shape.size() != rank || denom_shape[rank - 1] != 1) {
+    // Right-align the denominator against x (numpy broadcast rules) and require the
+    // trailing / normalized extent to be 1. A denominator that carries the normalized axis
+    // (e.g. `{2}` for x `{2,2}`) broadcasts each row against another row's variance, so fusing
+    // it into a row-wise RMS would silently change the result. Right-aligning also accepts
+    // valid lower-rank row-wise denominators (`{1}` for x `{1,1024}`, `{2,1}` for
+    // x `{1,2,1024}`), which an exact-rank check wrongly rejects.
+    if (denom_shape.size() > rank) {
         return false;
     }
 
-    if (!reshape_node) {
-        return keep_dims;
+    std::vector<ov::Dimension> denom(rank, ov::Dimension(1));
+    const size_t align = rank - denom_shape.size();
+    for (size_t i = 0; i < denom_shape.size(); ++i) {
+        denom[align + i] = denom_shape[i];
     }
 
-    // With Reshape present, verify leading dimensions [0 .. rank - 2] match x_shape[0 .. rank - 2]
-    // so Reshape only restores (or preserves) the reduced trailing singleton dimension without
-    // reordering, splitting, or merging outer axes.
+    if (!denom[rank - 1].is_static() || denom[rank - 1].get_length() != 1) {
+        return false;
+    }
+
+    // With Reshape present, verify the right-aligned leading dims [0 .. rank - 2] match
+    // x_shape[0 .. rank - 2] so Reshape only restores (or preserves) the reduced trailing
+    // singleton dimension without reordering, splitting, or merging outer axes.
     const auto reshape = ov::as_type_ptr<v1::Reshape>(reshape_node);
-    const auto& reshape_in_shape = reshape->get_input_partial_shape(0);
-    const auto reshape_pattern = ov::as_type_ptr<v0::Constant>(reshape->get_input_node_shared_ptr(1));
+    const auto& reshape_in_shape = reshape ? reshape->get_input_partial_shape(0) : ov::PartialShape{};
+    const auto reshape_pattern =
+        reshape ? ov::as_type_ptr<v0::Constant>(reshape->get_input_node_shared_ptr(1)) : nullptr;
     std::vector<int64_t> pattern_vals;
-    const bool has_special_zero_pattern = reshape->get_special_zero() && reshape_pattern != nullptr &&
+    const bool has_special_zero_pattern = reshape && reshape->get_special_zero() && reshape_pattern != nullptr &&
                                           reshape_in_shape.rank().is_static() &&
                                           reshape_in_shape.size() == (keep_dims ? rank : rank - 1) &&
                                           ov::shape_size(reshape_pattern->get_shape()) == rank;
@@ -75,35 +85,28 @@ bool is_valid_last_axis_denom(const ov::PartialShape& x_shape,
         pattern_vals = reshape_pattern->cast_vector<int64_t>();
     }
 
-    size_t unmatched_dynamic_dims = 0;
-    bool all_other_leading_dims_positive = true;
     for (size_t i = 0; i + 1 < rank; ++i) {
         const auto& x_dim = x_shape[i];
-        const auto& denom_dim = denom_shape[i];
+        const auto& denom_dim = denom[i];
 
-        if (x_dim.is_static() && denom_dim.is_static()) {
-            if (x_dim != denom_dim) {
-                return false;
-            }
-            if (x_dim.get_length() <= 0) {
-                all_other_leading_dims_positive = false;
-            }
+        if (!x_dim.is_static() || !denom_dim.is_static()) {
+            // A dynamic leading dim is resolved at runtime; row-wise normalization only
+            // depends on the normalized (trailing) axis checked above, so it is safe.
             continue;
+        }
+
+        if (x_dim != denom_dim) {
+            // Leading extent mismatch means the denominator does not describe this x's rows.
+            return false;
         }
 
         const bool copied_by_special_zero = has_special_zero_pattern && pattern_vals[i] == 0;
-        if (copied_by_special_zero || ov::symbol::are_equal(x_dim.get_symbol(), denom_dim.get_symbol())) {
-            all_other_leading_dims_positive = false;
-            continue;
-        }
-
-        if (!x_dim.compatible(denom_dim)) {
+        if (copied_by_special_zero && x_dim.get_length() <= 0) {
             return false;
         }
-        ++unmatched_dynamic_dims;
     }
 
-    return unmatched_dynamic_dims == 0 || (unmatched_dynamic_dims == 1 && all_other_leading_dims_positive);
+    return true;
 }
 
 }  // namespace
@@ -231,7 +234,13 @@ RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert,
         if (pattern_map.count(add_eps_opt_reshape) != 0U) {
             reshape_node = pattern_map.at(add_eps_opt_reshape).get_node_shared_ptr();
         }
-        const auto& denom_output = pattern_map.count(div_x) != 0U ? pattern_map.at(sqrt) : pattern_map.at(div_or_pow);
+        // The denominator that must broadcast row-wise against x is the *reduced* tensor
+        // (ReduceMean output), optionally followed by the restoring Reshape. For the
+        // Power(sqrt, -1) / Divide forms the matched value is the reciprocal (same shape as x),
+        // so it cannot be used to decide broadcast validity.
+        const auto& denom_output = pattern_map.count(add_eps_opt_reshape) != 0U
+                                       ? pattern_map.at(add_eps_opt_reshape)
+                                       : Output<Node>(mean_node);
         const auto& denom_shape = denom_output.get_partial_shape();
         const auto& x_shape = x_output.get_partial_shape();
         const auto& axes = pattern_map.at(mean_axes).get_node_shared_ptr();
@@ -281,6 +290,27 @@ RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert,
                 }
                 rms_axis = 1;
             } else if (!is_valid_last_axis_denom(x_shape, denom_shape, keep_dims, reshape_node)) {
+                return false;
+            }
+        }
+
+        // The RMS op preserves the shape of its data input, and GPU can fuse an elementwise
+        // consumer into it as a post-op using the RMS output layout. Two broadcasts cannot be
+        // represented that way:
+        //   1. the matched root itself is larger than the normalization input (e.g. a gamma
+        //      that expands the normalized axis), and
+        //   2. a rank-raising elementwise consumer of the replaced node (e.g. a rank-expanding
+        //      gamma absorbed later by GPU post-op fusion on the gamma-less inner norm).
+        // Keep such patterns fully decomposed instead of silently dropping the extra dims.
+        const auto& rms_input_shape = x_output.get_partial_shape();
+        if (m.get_match_root()->get_output_partial_shape(0) != rms_input_shape) {
+            return false;
+        }
+        const auto& replaced = elementwise_affine ? m.get_match_root() : mul_or_div_node;
+        for (const auto& target_input : replaced->get_output_target_inputs(0)) {
+            const auto& consumer = target_input.get_node()->shared_from_this();
+            if (ov::is_type<ov::op::util::BinaryElementwiseArithmetic>(consumer) &&
+                consumer->get_output_partial_shape(0).rank() != rms_input_shape.rank()) {
                 return false;
             }
         }
