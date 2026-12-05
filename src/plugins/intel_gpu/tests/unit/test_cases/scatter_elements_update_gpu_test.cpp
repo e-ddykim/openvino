@@ -3,8 +3,11 @@
 //
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <intel_gpu/graph/network.hpp>
 #include <intel_gpu/graph/topology.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
@@ -1148,3 +1151,89 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_opt_local_kernel_dynamic) {
         }
     }
 }
+
+// Regression coverage for the f32 numerical contract of the opt_local_sum kernel. The
+// default path must give the same result as `_ref`, so both are run over identical inputs
+// and compared. These cases are the ones the local-staging design got wrong before f32 was
+// routed through the direct per-update global atomic: re-associating the seed with a
+// zero-based window turned a finite sum into +inf, and skipping a net-zero slot lost the
+// -0.0 + +0.0 = +0.0 sign rule.
+namespace {
+float run_scatter_elements_sum_f32(const std::vector<float>& data_values,
+                                   const std::vector<int32_t>& index_values,
+                                   const std::vector<float>& update_values,
+                                   bool force_ref) {
+    auto& engine = get_test_engine();
+    const auto data = engine.allocate_memory({data_types::f32, format::bfyx,
+                                              tensor{static_cast<int32_t>(data_values.size()), 1, 1, 1}});
+    const auto indices = engine.allocate_memory({data_types::i32, format::bfyx,
+                                                 tensor{static_cast<int32_t>(index_values.size()), 1, 1, 1}});
+    const auto updates = engine.allocate_memory({data_types::f32, format::bfyx,
+                                                 tensor{static_cast<int32_t>(update_values.size()), 1, 1, 1}});
+    set_values(data, data_values);
+    set_values(indices, index_values);
+    set_values(updates, update_values);
+
+    topology topology;
+    topology.add(input_layout("Data", data->get_layout()));
+    topology.add(input_layout("Indices", indices->get_layout()));
+    topology.add(input_layout("Updates", updates->get_layout()));
+    topology.add(scatter_elements_update("ScatterElementsUpdate", input_info("Data"), input_info("Indices"),
+                                         input_info("Updates"), 0, ScatterElementsUpdateOp::Reduction::SUM, true));
+
+    auto config = get_test_default_config(engine);
+    if (force_ref) {
+        ov::intel_gpu::ImplementationDesc impl_desc{format::bfyx, "scatter_elements_update_ref", impl_types::ocl};
+        ov::intel_gpu::ImplForcingMap forcing_map{{"ScatterElementsUpdate", impl_desc}};
+        config.set_property(ov::intel_gpu::force_implementations(forcing_map));
+    }
+
+    network network(engine, topology, config);
+    network.set_input_data("Data", data);
+    network.set_input_data("Indices", indices);
+    network.set_input_data("Updates", updates);
+    const auto outputs = network.execute();
+
+    const auto impl_name = network.get_implementation_info("ScatterElementsUpdate");
+    EXPECT_EQ(impl_name.rfind(force_ref ? "scatter_elements_update_ref" : "scatter_elements_update_opt_local_sum", 0), 0u)
+        << "unexpected kernel for force_ref=" << force_ref << ": " << impl_name;
+
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(
+        outputs.at("ScatterElementsUpdate").get_memory(), get_test_stream());
+    return output_ptr[0];
+}
+}  // namespace
+
+TEST(scatter_elements_update_gpu_fp32, sum_f32_matches_ref_finite_overflow) {
+    // Output is larger than one staging window (20000 > 4096). A finite seed combined with
+    // two finite updates must stay finite; `_ref` gives FLT_MAX, a zero-based staged partial
+    // sum would give inf.
+    constexpr int32_t out_len = 20000;
+    std::vector<float> data_values(out_len, 0.0f);
+    data_values[0] = -std::numeric_limits<float>::max();
+    const std::vector<int32_t> index_values{0, 0};
+    const std::vector<float> update_values{std::numeric_limits<float>::max(),
+                                           std::numeric_limits<float>::max()};
+
+    const float ref = run_scatter_elements_sum_f32(data_values, index_values, update_values, true);
+    const float opt = run_scatter_elements_sum_f32(data_values, index_values, update_values, false);
+    EXPECT_TRUE(std::isfinite(ref));
+    EXPECT_TRUE(std::isfinite(opt)) << "opt produced a non-finite result where _ref is finite";
+    EXPECT_EQ(ref, opt);
+}
+
+TEST(scatter_elements_update_gpu_fp32, sum_f32_matches_ref_signed_zero) {
+    // -0.0 seed plus a +0.0 update must yield +0.0, exactly as `_ref`'s float CAS does; a
+    // bitwise zero skip would keep -0.0. The reciprocal makes a wrong sign visible.
+    constexpr int32_t out_len = 20000;
+    std::vector<float> data_values(out_len, 1.0f);
+    data_values[0] = -0.0f;
+    const std::vector<int32_t> index_values{0};
+    const std::vector<float> update_values{0.0f};
+
+    const float ref = run_scatter_elements_sum_f32(data_values, index_values, update_values, true);
+    const float opt = run_scatter_elements_sum_f32(data_values, index_values, update_values, false);
+    EXPECT_EQ(std::signbit(ref), std::signbit(opt)) << "opt flipped the sign of zero";
+    EXPECT_EQ(1.0f / ref, 1.0f / opt);
+}
+

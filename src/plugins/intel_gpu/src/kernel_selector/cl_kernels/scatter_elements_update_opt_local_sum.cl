@@ -43,6 +43,9 @@
 #endif
 
 // Accumulator encoding, identical to _ref's, so the two are interchangeable.
+// f32 is bit-reinterpreted into the int accumulator and accumulated in floating point,
+// which differs from the integer/fixed-point encodings and must avoid local staging.
+#define F32_ACCUM    (INPUT2_IS_FP && INPUT2_TYPE_SIZE == 4)
 #define FP_SCALE     65504.0f
 #define FP_SCALE_MAX 2147483648.0f
 #define FP_SCALE_MIN -FP_SCALE_MAX
@@ -176,6 +179,14 @@ KERNEL(scatter_elements_update_opt_local_sum)(
 #endif
     }
 
+#if F32_ACCUM
+    // f32 must match `_ref`'s numerical contract exactly. `_ref` adds every update directly
+    // to the seeded accumulator, so a seed like -FLT_MAX combined with +FLT_MAX,+FLT_MAX
+    // stays finite. Staging the updates in a zero-based window first would sum them to +inf
+    // and only then fold the seed, changing the result. Local staging is an integer/fixed-point
+    // optimization only; f32 keeps the direct per-update global atomic.
+    FUNC_CALL(atomic_add_global)(&output_fp[output_idx], val_fixed);
+#else
     for (uint i = lid; i < WINDOW_SIZE; i += lsize) {
         local_window[i] = FP_INT_ZERO;
     }
@@ -193,14 +204,17 @@ KERNEL(scatter_elements_update_opt_local_sum)(
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Flush only touched slots; skipping a net-zero one is exact. The accumulator carries
-    // WINDOW_SIZE of slack, so a window anchored near the end cannot run past it.
+    // Flush only touched slots; skipping a net-zero one is exact for the integer and
+    // fixed-point encodings, where adding zero is a no-op. The f32 case is handled above and
+    // never reaches this staging path. The accumulator carries WINDOW_SIZE of slack, so a
+    // window anchored near the end cannot run past it.
     for (uint i = lid; i < WINDOW_SIZE; i += lsize) {
         int v = local_window[i];
         if (v != FP_INT_ZERO) {
             FUNC_CALL(atomic_add_global)(&output_fp[window_base + i], v);
         }
     }
+#endif
 
 #elif ITER == 2  // Finalize: decode the fixed-point accumulator back to the output type.
     #if OUTPUT_DIMS == 4
@@ -238,5 +252,6 @@ KERNEL(scatter_elements_update_opt_local_sum)(
 #undef FP_SCALE_MAX
 #undef FP_SCALE_MIN
 #undef FP_INT_ZERO
+#undef F32_ACCUM
 #undef CAS_ADD
 #undef ATOMIC_ADD_OP
