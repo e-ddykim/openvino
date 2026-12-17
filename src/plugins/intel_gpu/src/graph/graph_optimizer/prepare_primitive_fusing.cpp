@@ -61,6 +61,9 @@
 #if OV_GPU_WITH_CM
 #include "impls/cm/fully_connected_woq_u2.hpp"
 #endif
+#if OV_GPU_WITH_OCL
+#    include "impls/ocl_v2/fc_dpas_f16/fully_connected_dpas_f16.hpp"
+#endif
 
 using namespace cldnn;
 
@@ -749,6 +752,14 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             if (lo.has_all_enabled_onednn_impls_optimization_attribute() && lo.get_preferred_impl_type(node, format::any /*dummy*/) == impl_types::onednn) {
                 return true;
             }
+#if OV_GPU_WITH_OCL
+            // f16 FCs that fc_dpas_f16 runs instead of oneDNN: it applies one fused residual sum, and any other fused op
+            // sends the FC back to oneDNN, which applies it as a post-op.
+            if (lo.has_all_enabled_onednn_impls_optimization_attribute() &&
+                cldnn::ocl::FullyConnectedDpasF16ImplementationManager::accepts_post_op_fusion(node)) {
+                return true;
+            }
+#endif
             auto in_dt = node.get_input_layout(0).data_type;
             return node.is_dynamic() || data_type_traits::is_i8_u8(in_dt);
         };

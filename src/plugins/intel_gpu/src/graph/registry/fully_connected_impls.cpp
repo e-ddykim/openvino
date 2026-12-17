@@ -13,6 +13,7 @@
 #endif
 #if OV_GPU_WITH_OCL
     #include "impls/ocl_v2/ternocl_int2/fully_connected_ternocl_int2.hpp"
+    #include "impls/ocl_v2/fc_dpas_f16/fully_connected_dpas_f16.hpp"
 #endif
 
 #if OV_GPU_WITH_CM
@@ -39,6 +40,7 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::dynamic_shape)
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_CM(cm::FullyConnectedWoqU2ImplementationManager, shape_types::any)
+        OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::FullyConnectedDpasF16ImplementationManager, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::FullyConnectedImplementationManager, shape_types::static_shape)
         // On Intel GPUs oneDNN implements a matmul with runtime dims only with a reference kernel, so the
         // shape-agnostic impl gives no benefit over the per-shape static impls there.
