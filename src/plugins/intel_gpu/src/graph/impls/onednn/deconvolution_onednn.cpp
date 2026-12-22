@@ -33,7 +33,7 @@ static std::shared_ptr<dnnl::deconvolution_forward::primitive_desc> get_deconvol
     dnnl::memory::dims pad_l(pads_begin.begin(), pads_begin.end());
     dnnl::memory::dims pad_r(pads_begin.begin(), pads_begin.end());
 
-    auto [input_md, weights_md, output_md] = onednn::get_conv_memory_descs(input_layout, weights_layout, output_layout, tag_in_out);
+    auto [input_md, weights_md, output_md] = onednn::get_conv_memory_descs(input_layout, weights_layout, output_layout, tag_in_out, false);
     auto grouped_weights = format::is_grouped(weights_layout.format) || prim->grouped_weights_shape;
 
     for (size_t i = 0; i < dilation.size(); i++) {
@@ -168,7 +168,8 @@ public:
         auto [input_md, weights_md, output_md] = onednn::get_conv_memory_descs(impl_params->get_input_layout(0),
                                                                             impl_params->get_input_layout(1),
                                                                             impl_params->get_output_layout(),
-                                                                            dnnl::memory::format_tag::undef);
+                                                                            dnnl::memory::format_tag::undef,
+                                                                            false);
 
         dnnl::memory::dims strides;
         dnnl::memory::dims dilates;

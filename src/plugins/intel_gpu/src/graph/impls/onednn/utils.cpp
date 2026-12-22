@@ -343,6 +343,11 @@ cldnn::format convert_data_format(dnnl::memory::format_tag fmt) {
 }
 
 int64_t get_offset(const cldnn::layout& l, const dnnl::memory::desc& desc) {
+    // A submemory descriptor already contains the physical view offset in
+    // offset0. Applying the layout's lower padding again would shift it twice.
+    if (desc.get_submemory_offset() != 0) {
+        return 0;
+    }
     int64_t offset = 0;
     auto b_padding = l.data_padding._lower_size[0];
     auto f_padding = l.data_padding._lower_size[1];
@@ -604,6 +609,88 @@ private:
     }
 };
 
+// Builds a convolution input descriptor. For a static padded layout, also try
+// to describe the padded allocation as a parent and the logical input as a
+// submemory view. The view preserves blocked formats and carries the lower
+// padding in offset0, so no dense copy is needed.
+static bool make_conv_input_memory_desc(MemoryDescriptorBuilder& input_mdb, const cldnn::layout& input_layout, dnnl::memory::desc& input_desc) {
+    input_desc = input_mdb.build();
+    if (!input_layout.data_padding || !input_layout.is_static() || input_layout.data_padding.is_dynamic()) {
+        return false;
+    }
+
+    try {
+        const auto logical_dims = input_desc.get_dims();
+        auto padded_dims = input_layout.get_padded_dims();
+        if (padded_dims.size() > logical_dims.size()) {
+            for (size_t i = logical_dims.size(); i < padded_dims.size(); ++i) {
+                if (padded_dims[i] != 1) {
+                    return false;
+                }
+            }
+            padded_dims.resize(logical_dims.size());
+        }
+        if (padded_dims.size() != logical_dims.size()) {
+            return false;
+        }
+
+        ov::PartialShape padded_shape(padded_dims);
+        auto parent_layout = input_layout;
+        parent_layout.set_partial_shape(padded_shape);
+        parent_layout.data_padding = padding{};
+        auto parent_desc = layout_to_memory_desc(parent_layout, dnnl::memory::format_tag::undef);
+
+        // Do not describe a different physical allocation. In particular,
+        // blocked formats may round padding up to a block boundary.
+        if (parent_desc.get_size() != input_layout.bytes_count()) {
+            return false;
+        }
+
+        dnnl::memory::dims offsets(logical_dims.size(), 0);
+        for (size_t i = 0; i < logical_dims.size(); ++i) {
+            offsets[i] = input_layout.data_padding._lower_size[i];
+        }
+        auto view_desc = parent_desc.submemory_desc(logical_dims, offsets);
+
+        // offset0 is the physical origin of the logical input in the parent.
+        // It must agree with cldnn's own linear-offset calculation.
+        if (view_desc.get_submemory_offset() != static_cast<dnnl::memory::dim>(input_layout.get_linear_offset())) {
+            return false;
+        }
+        if (!input_layout.format.is_blocked()) {
+            auto pitches = input_layout.get_pitches();
+            if (pitches.size() < logical_dims.size()) {
+                return false;
+            }
+            pitches.resize(logical_dims.size());
+            if (view_desc.get_strides() != dnnl::memory::dims(pitches.begin(), pitches.end())) {
+                return false;
+            }
+        }
+        input_desc = view_desc;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool can_use_onednn_conv_padding(const cldnn::layout& input_layout, bool keep_rank) {
+    if (!input_layout.data_padding || !input_layout.is_static() || input_layout.data_padding.is_dynamic()) {
+        return false;
+    }
+
+    try {
+        MemoryDescriptorBuilder input_mdb(input_layout, dnnl::memory::format_tag::undef);
+        if (keep_rank) {
+            input_mdb.keep_rank();
+        }
+        dnnl::memory::desc input_desc;
+        return make_conv_input_memory_desc(input_mdb, input_layout, input_desc);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 // Public API functions using the builder
 dnnl::memory::desc layout_to_memory_desc(const cldnn::layout& l, dnnl::memory::format_tag target_fmt) {
     return MemoryDescriptorBuilder(l, target_fmt).build();
@@ -639,7 +726,8 @@ dnnl::memory::desc layout_to_memory_desc(cldnn::layout l, bool use_default_forma
 std::tuple<dnnl::memory::desc, dnnl::memory::desc, dnnl::memory::desc> get_conv_memory_descs(cldnn::layout input_layout,
                                                                                              cldnn::layout weights_layout,
                                                                                              cldnn::layout output_layout,
-                                                                                             dnnl::memory::format_tag target_fmt) {
+                                                                                             dnnl::memory::format_tag target_fmt,
+                                                                                              bool allow_submemory) {
     bool need_blocked = input_layout.format.is_blocked() || output_layout.format.is_blocked();
     bool is_grouped = format::is_grouped(weights_layout.format);
 
@@ -653,7 +741,12 @@ std::tuple<dnnl::memory::desc, dnnl::memory::desc, dnnl::memory::desc> get_conv_
         output_mdb.keep_rank();
     }
 
-    auto input_desc = input_mdb.build();
+    dnnl::memory::desc input_desc;
+    if (allow_submemory) {
+        make_conv_input_memory_desc(input_mdb, input_layout, input_desc);
+    } else {
+        input_desc = input_mdb.build();
+    }
     auto weights_desc = weights_mdb.build();
     auto output_desc = output_mdb.build();
 

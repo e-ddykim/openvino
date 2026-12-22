@@ -468,6 +468,90 @@ TEST_F(test_layout_to_memory_desc, strides_cannot_flatten) {
     });
 }
 
+TEST_F(test_layout_to_memory_desc, conv_padded_input_uses_submemory_view) {
+    layout weights = layout{ov::PartialShape{16, 16, 1, 1}, data_types::f16, format::oiyx};
+
+    layout plain = layout{ov::PartialShape{2, 16, 4, 4}, data_types::f16, format::bfyx};
+    plain.data_padding = padding{{0, 16, 0, 0}, {0, 0, 0, 0}};
+    layout plain_output = plain;
+    plain_output.data_padding = padding{};
+    auto [plain_desc, plain_weights_desc, plain_output_desc] = get_conv_memory_descs(plain, weights, plain_output, dnnl::memory::format_tag::undef);
+    EXPECT_EQ(plain_desc.get_submemory_offset(), plain.get_linear_offset());
+    EXPECT_EQ(plain_desc.get_strides(), (dnnl::memory::dims{512, 16, 4, 1}));
+    EXPECT_EQ(get_offset(plain, plain_desc), 0);
+    EXPECT_TRUE(can_use_onednn_conv_padding(plain));
+
+    layout blocked = layout{ov::PartialShape{2, 16, 4, 4}, data_types::f16, format::b_fs_yx_fsv16};
+    blocked.data_padding = padding{{0, 16, 0, 0}, {0, 0, 0, 0}};
+    layout blocked_output = blocked;
+    blocked_output.data_padding = padding{};
+    auto [blocked_desc, blocked_weights_desc, blocked_output_desc] = get_conv_memory_descs(blocked, weights, blocked_output, dnnl::memory::format_tag::undef);
+    EXPECT_EQ(blocked_desc.get_submemory_offset(), blocked.get_linear_offset());
+    EXPECT_EQ(blocked_desc.get_strides(), (dnnl::memory::dims{512, 256, 64, 16}));
+    EXPECT_EQ(get_offset(blocked, blocked_desc), 0);
+    EXPECT_TRUE(can_use_onednn_conv_padding(blocked, true));
+
+    auto [any_desc, any_weights_desc, any_output_desc] = get_conv_memory_descs(blocked, weights, blocked_output, dnnl::memory::format_tag::any);
+    EXPECT_EQ(any_desc.get_submemory_offset(), blocked.get_linear_offset());
+    EXPECT_EQ(any_desc.get_strides(), blocked_desc.get_strides());
+    EXPECT_NO_THROW(find_data_format(any_desc));
+
+    layout rank3 = layout{ov::PartialShape{2, 16, 4}, data_types::f16, format::bfyx};
+    rank3.data_padding = padding{{0, 16, 0, 0}, {0, 0, 0, 0}};
+    layout rank3_weights = layout{ov::PartialShape{16, 16, 1}, data_types::f16, format::oiyx};
+    layout rank3_output = rank3;
+    rank3_output.data_padding = padding{};
+    auto [rank3_desc, rank3_weights_desc, rank3_output_desc] = get_conv_memory_descs(rank3, rank3_weights, rank3_output, dnnl::memory::format_tag::undef);
+    EXPECT_EQ(rank3_desc.get_ndims(), 3);
+    EXPECT_EQ(rank3_desc.get_submemory_offset(), rank3.get_linear_offset());
+    EXPECT_EQ(rank3_desc.get_strides(), (dnnl::memory::dims{128, 4, 1}));
+    EXPECT_NO_THROW(find_data_format(rank3_desc));
+    EXPECT_TRUE(can_use_onednn_conv_padding(rank3));
+}
+
+TEST_F(test_layout_to_memory_desc, conv_padded_input_spatial_and_feature) {
+    layout input = layout{ov::PartialShape{2, 16, 4, 4}, data_types::f16, format::bfyx};
+    input.data_padding = padding{{0, 16, 1, 0}, {0, 0, 0, 0}};
+    layout weights = layout{ov::PartialShape{16, 16, 1, 1}, data_types::f16, format::oiyx};
+    layout output = input;
+    output.data_padding = padding{};
+
+    auto [input_desc, weights_desc, output_desc] = get_conv_memory_descs(input, weights, output, dnnl::memory::format_tag::undef);
+    const auto pitches = input.get_pitches();
+    EXPECT_EQ(input_desc.get_submemory_offset(), input.get_linear_offset());
+    EXPECT_EQ(input_desc.get_strides(), dnnl::memory::dims(pitches.begin(), pitches.end()));
+    EXPECT_EQ(get_offset(input, input_desc), 0);
+    EXPECT_TRUE(can_use_onednn_conv_padding(input));
+}
+
+TEST_F(test_layout_to_memory_desc, conv_padded_input_fallback_for_unaligned_block) {
+    layout blocked = layout{ov::PartialShape{2, 16, 4, 4}, data_types::f16, format::b_fs_yx_fsv16};
+    blocked.data_padding = padding{{0, 1, 0, 0}, {0, 0, 0, 0}};
+    EXPECT_FALSE(can_use_onednn_conv_padding(blocked, true));
+    layout weights = layout{ov::PartialShape{16, 16, 1, 1}, data_types::f16, format::oiyx};
+    layout output = blocked;
+    output.data_padding = padding{};
+    auto [input_desc, weights_desc, output_desc] = get_conv_memory_descs(blocked, weights, output, dnnl::memory::format_tag::undef);
+    EXPECT_EQ(input_desc.get_submemory_offset(), 0);
+
+    layout plain = layout{ov::PartialShape{2, 16, 4, 4}, data_types::f16, format::bfyx};
+    plain.data_padding = padding{{0, 1, 0, 0}, {0, 0, 0, 0}};
+    EXPECT_TRUE(can_use_onednn_conv_padding(plain));
+}
+
+TEST_F(test_layout_to_memory_desc, conv_padded_input_non_default_format) {
+    layout byxf = layout{ov::PartialShape{2, 16, 4, 4}, data_types::f16, format::byxf};
+    byxf.data_padding = padding{{0, 1, 0, 0}, {0, 0, 0, 0}};
+    layout weights = layout{ov::PartialShape{16, 16, 1, 1}, data_types::f16, format::oiyx};
+    layout output = byxf;
+    output.data_padding = padding{};
+    auto [input_desc, weights_desc, output_desc] = get_conv_memory_descs(byxf, weights, output, dnnl::memory::format_tag::undef);
+    EXPECT_EQ(input_desc.get_submemory_offset(), byxf.get_linear_offset());
+    EXPECT_EQ(input_desc.get_strides(), (dnnl::memory::dims{272, 1, 68, 17}));
+    EXPECT_EQ(get_offset(byxf, input_desc), 0);
+    EXPECT_TRUE(can_use_onednn_conv_padding(byxf));
+}
+
 TEST_F(test_layout_to_memory_desc, quantize_use_default) {
     layout l = layout{ov::PartialShape{1, 256}, data_types::f32, format::bfyx};
     auto desc = layout_to_memory_desc(l, true, false);

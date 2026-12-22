@@ -10,6 +10,10 @@
 
 #include "assign_inst.h"
 #include "concatenation_inst.h"
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include "convolution_inst.h"
+#include <impls/onednn/utils.hpp>
+#endif
 #include "condition_inst.h"
 #include "convert_color_inst.h"
 #include "fully_connected_inst.h"
@@ -83,6 +87,25 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
 
                 if (batch_padding && !feature_padding && !spatial_padding) {
                     batch_padding = false;
+                }
+
+                bool use_conv_padding_view = false;
+#ifdef ENABLE_ONEDNN_FOR_GPU
+                if ((spatial_padding || batch_padding) && node.is_type<convolution>() && has_in_place_concat_user(input) &&
+                    node.get_preferred_impl_type() == impl_types::onednn && !in_layout.is_dynamic() && !in_padding.is_dynamic()) {
+                    const auto& conv = node.as<convolution>();
+                    const bool grouped_weights = format::is_grouped(node.get_input_layout(1).format) || conv.get_primitive()->grouped_weights_shape;
+                    // Grouped-weight rank/format adjustment happens later in convolution_onednn.
+                    // Keep that path unchanged here to avoid approving a different descriptor rank.
+                    if (!grouped_weights) {
+                        const bool keep_rank = in_layout.format.is_blocked() || node.get_output_layout(false).format.is_blocked();
+                        use_conv_padding_view = onednn::can_use_onednn_conv_padding(in_layout, keep_rank);
+                    }
+                }
+#endif
+                if (use_conv_padding_view) {
+                    // The convolution descriptor represents the complete padded allocation, so no reorder is needed.
+                    continue;
                 }
 
                 if (spatial_padding || batch_padding) {
