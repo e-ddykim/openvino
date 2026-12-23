@@ -538,17 +538,35 @@ KERNEL(pa_kv_cache_update)(
     OPTIONAL_SHAPE_INFO_ARG
     __global const INPUT0_TYPE* key_data,
     __global const INPUT1_TYPE* value_data,
+#if PA_DEVICE_META
+    const __global int* meta,
+#else
     __global const INPUT2_TYPE* past_lens,
     __global const INPUT3_TYPE* block_indices,
     __global const INPUT4_TYPE* block_indices_begins,
     __global const INPUT5_TYPE* subsequence_begins,
+#endif
     __global OUTPUT_TYPE* key_cache_data,
     __global OUTPUT1_TYPE* value_cache_data,
+#if !PA_DEVICE_META
     const __global int* blocked_indexes_start,
     const __global int* blocked_indexes_end,
     const __global int* gws_seq_indexes_correspondence,
+#endif
     const int is_prefill_stage
 ) {
+#if PA_DEVICE_META
+    // GENERATE-only variant (paged_attention_opt.cpp): the 2nd+ token branch reads past_lens, block_indices_begins and
+    // block_indices from the device copy of the subsequence metadata. The PREFILL branch below is compiled but never runs,
+    // so its arrays alias meta.
+    const __global int* past_lens = meta + meta[1];
+    const __global int* block_indices_begins = meta + meta[2];
+    const __global int* block_indices = meta + meta[3];
+    const __global int* subsequence_begins = meta;
+    const __global int* blocked_indexes_start = meta;
+    const __global int* blocked_indexes_end = meta;
+    const __global int* gws_seq_indexes_correspondence = meta;
+#endif
     // If the the number of new tokens equals to the number of past_lens elements,
     // then it's the 2nd+ iteration
     const uint KEY_IN_STRIDE = KV_HEADS_NUM * K_HEAD_SIZE + INPUT0_PAD_AFTER_FEATURE_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM;

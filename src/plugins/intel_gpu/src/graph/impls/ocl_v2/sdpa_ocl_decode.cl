@@ -376,9 +376,13 @@ KERNEL(sdpa_ocl_decode)(
     const __global INPUT0_TYPE* query,
     const __global INPUT1_TYPE* key_cache,
     const __global INPUT2_TYPE* value_cache,
+#if PA_DEVICE_META
+    const __global int* meta,
+#else
     const __global INPUT3_TYPE* past_lens,
     const __global INPUT4_TYPE* block_indices,
     const __global INPUT5_TYPE* block_indices_begins,
+#endif
 #if HAS_SCALE_INPUT
     const __global SCALE_INPUT_TYPE* scale,
 #endif
@@ -389,6 +393,12 @@ KERNEL(sdpa_ocl_decode)(
     __global SOFTMAX_ACCUMULATOR_TYPE* exp_sums,
     __global SOFTMAX_ACCUMULATOR_TYPE* max_logits,
     __global OUTPUT_TYPE* tmp_out) {
+#if PA_DEVICE_META
+    // Device copy of the subsequence metadata (paged_attention_opt.cpp): the PA inputs it comes from sit in host memory.
+    const __global int* past_lens = meta + meta[1];
+    const __global int* block_indices_begins = meta + meta[2];
+    const __global int* block_indices = meta + meta[3];
+#endif
     // Inputs / outputs (same shapes pa_sdpa_opt documents):
     //   query:       [sequences_num, HEADS_NUM * K_HEAD_SIZE]  (+ optional feature padding)
     //   key_cache:   [num_blocks, KV_HEADS_NUM, PAGED_ATTENTION_BLOCK_SIZE, K_HEAD_SIZE]

@@ -80,6 +80,20 @@ inline size_t align_up(size_t value, size_t alignment) {
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
+// PROTOTYPE (device PA metadata for GENERATE): the decode path's internal buffers (paged_attention_opt.cpp,
+// get_internal_buffer_descs()) are 0-2 the kv_cache_update block distribution, 3-5 the decode exp_sums / max_logits / tmp_out,
+// 6 the host staging and 7 the device copy of the subsequence metadata read by sdpa_ocl_decode and the single-token
+// finalization ("PA_DEVICE_META"). Layout (ints): header of 10, meta[1] = offset of past_lens, meta[2] = block_indices_begins,
+// meta[3] = block_indices; the other header ints are unused here.
+constexpr uint32_t pa_decode_meta_host_buffer = 6;
+constexpr uint32_t pa_decode_meta_buffer = 7;
+constexpr size_t pa_decode_meta_header = 10;
+// Operations whose decode reads the metadata from the device copy: those sdpa_ocl_decode serves, minus adaptive R-KV, whose
+// extra internal buffers are indexed after the decode ones.
+inline bool pa_decode_device_meta_allowed(const kernel_impl_params& params) {
+    return !params.typed_desc<paged_attention>()->has_adaptive_rkv;
+}
+
 // 2D block IO surface rules: width >= 64 B and a multiple of 4, pitch >= 64 B and a multiple of 16, and a
 // 64 B aligned base. Callers pass the per-head row, of which the pitch and the base offset are integer
 // multiples, so each rule reduces to a test on row_bytes ("Block2d rules" in the docs).

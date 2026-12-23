@@ -73,6 +73,13 @@ inline bool get_kv_compressed(const RuntimeParams& params) {
     return data_type_traits::is_i8_u8(key_cache_layout.data_type) || data_type_traits::is_i4_u4(key_cache_layout.data_type);
 }
 
+// PROTOTYPE: GENERATE reads the subsequence metadata (past_lens, block_indices_begins, block_indices) from one device buffer
+// that execute() fills from the PA inputs, which sit in USM host memory under GenAI. Decided from the descriptor alone, as
+// SDPAOclDecodeGenerator::supported() is, because it selects kernel arguments.
+inline bool use_decode_device_meta(const RuntimeParams& params) {
+    return SDPAOclDecodeGenerator::supported(params) && sdpa_ocl_utils::pa_decode_device_meta_allowed(params);
+}
+
 // Whether paged_attention_opt.cl reads the uncompressed K page with a 2D block transpose instead of a per-lane vload16
 // (USE_2D_BLOCK_IO_K_TM): xe_hpc and Xe2+ only, the arch check keeps the 2D block read off a part without it (the rest
 // read per lane). The K row is the surface width and pitch; the page base is a whole number of pages, which the pitch rule keeps
@@ -804,6 +811,7 @@ public:
         auto jit = PagedAttentionGeneratorBase::get_jit_constants(params);
         jit.make("SDPA_STAGE_1", 1);
         jit.make("HEADS_PER_WI", 1);
+        jit.make("PA_DEVICE_META", use_decode_device_meta(params) ? 1 : 0);
 
         const auto& in_offsets_map = params.in_port_to_shape_info_offset;
         const auto& out_offsets_map = params.out_port_to_shape_info_offset;
@@ -818,7 +826,11 @@ public:
         Arguments args;
         const auto desc = params.typed_desc<paged_attention>();
 
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});  // past_lens
+        if (use_decode_device_meta(params)) {
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, sdpa_ocl_utils::pa_decode_meta_buffer});  // PA_DEVICE_META
+        } else {
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});  // past_lens
+        }
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
 
         const auto has_scores_output = desc->has_scores_output();
@@ -1283,7 +1295,10 @@ protected:
 
 class KVCacheUpdateGenerator : public KernelGenerator {
 public:
-    KVCacheUpdateGenerator() : KernelGenerator("pa_kv_cache_update_ref") {}
+    // device_meta: the GENERATE-only variant that reads the device copy of the subsequence metadata (PA_DEVICE_META).
+    explicit KVCacheUpdateGenerator(bool device_meta = false)
+        : KernelGenerator("pa_kv_cache_update_ref", device_meta ? "_generate_meta" : ""),
+          m_device_meta(device_meta) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const kernel_impl_params& params) const override {
@@ -1330,6 +1345,7 @@ protected:
         jit.make("GENERATE_STAGE_K_BLOCK_SIZE", get_generate_stage_block_size(desc->k_head_size));
         jit.make("GENERATE_STAGE_V_BLOCK_SIZE", get_generate_stage_block_size(desc->v_head_size));
 
+        jit.make("PA_DEVICE_META", m_device_meta ? 1 : 0);
         const bool is_kv_compressed = get_kv_compressed(params);
         jit.make("IS_KV_COMPRESSED", is_kv_compressed ? 1 : 0);
         if (is_kv_compressed) {
@@ -1387,18 +1403,24 @@ protected:
         // Inputs
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY});                   // key
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE});                 // value
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});             // past_lens
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});         // block_indices
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});  // block_indices_begins
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SUBSEQUENCE_BEGINS});    // subsequence_begins
+        if (m_device_meta) {
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, sdpa_ocl_utils::pa_decode_meta_buffer});  // PA_DEVICE_META
+        } else {
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});             // past_lens
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});         // block_indices
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});  // block_indices_begins
+            args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SUBSEQUENCE_BEGINS});    // subsequence_begins
+        }
 
         // Outputs
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY_CACHE});    // key_cache
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE_CACHE});  // value_cache
 
-        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
-        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
-        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
+        if (!m_device_meta) {
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
+            args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
+        }
         args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
 
         return args;
@@ -1438,6 +1460,9 @@ protected:
             scalars[0].v.u32 = static_cast<uint32_t>(is_prefill);
         }};
     }
+
+private:
+    bool m_device_meta = false;
 };
 
 class KVCacheRotateGenerator : public KernelGenerator {
@@ -1687,6 +1712,8 @@ public:
     }
 
     Stage::Ptr kv_cache_update = make_stage<KVCacheUpdateGenerator>();
+    // GENERATE-only variant of kv_cache_update that reads the device metadata (use_decode_device_meta()).
+    Stage::Ptr kv_cache_update_generate = make_stage<KVCacheUpdateGenerator>(true);
     Stage::Ptr pa_single_token = make_stage<PagedAttentionGeneratorSingleToken>();
     Stage::Ptr pa_gqa_single_token = make_stage<PagedAttentionGeneratorGQASingleToken>();
     Stage::Ptr pa_single_token_finalization = make_stage<PagedAttentionGeneratorSingleTokenFinalization>();
@@ -1725,6 +1752,9 @@ public:
 #endif
 
         add_stage(kv_cache_update, params);
+        if (use_decode_device_meta(params)) {
+            add_stage(kv_cache_update_generate, params);
+        }
         add_stage(pa_multi_token, params);
         if (supports_gqa_multi_tokens_dpas_kernel(params)) {
             add_stage(pa_small_q, params);
@@ -1988,6 +2018,39 @@ public:
         update_rt_params(inst);
     }
 
+    // PA_DEVICE_META: past_lens, block_indices_begins and block_indices into the host staging buffer; copy_decode_meta() moves it
+    // to the device before the first kernel of the execution.
+    static void fill_decode_meta(paged_attention_inst& instance) {
+        auto& stream = instance.get_network().get_stream();
+        const auto& intermediates_memories = instance.get_intermediates_memories();
+        OPENVINO_ASSERT(intermediates_memories.size() > sdpa_ocl_utils::pa_decode_meta_buffer,
+                        "[GPU] Unexpected number of intermediates buffers for Paged Attention decode with device metadata");
+        mem_lock<int32_t, mem_lock_type::read> past_lens(instance.past_lens_memory_ptr(), stream);
+        mem_lock<int32_t, mem_lock_type::read> block_indices(instance.block_indices_memory_ptr(), stream);
+        mem_lock<int32_t, mem_lock_type::read> block_indices_begins(instance.block_indices_begins_memory_ptr(), stream);
+        mem_lock<int32_t, mem_lock_type::write> meta(intermediates_memories[sdpa_ocl_utils::pa_decode_meta_host_buffer], stream);
+        const size_t subsequences = past_lens.size();
+        const size_t blocks = block_indices.size();
+        const size_t off_pl = sdpa_ocl_utils::pa_decode_meta_header;
+        const size_t off_bib = off_pl + subsequences;
+        const size_t off_bi = off_bib + block_indices_begins.size();
+        OPENVINO_ASSERT(off_bi + blocks <= meta.size(), "[GPU] Paged Attention decode metadata buffer is too small");
+        std::fill_n(meta.data(), sdpa_ocl_utils::pa_decode_meta_header, 0);
+        meta[1] = static_cast<int32_t>(off_pl);
+        meta[2] = static_cast<int32_t>(off_bib);
+        meta[3] = static_cast<int32_t>(off_bi);
+        std::copy_n(past_lens.data(), subsequences, meta.data() + off_pl);
+        std::copy_n(block_indices_begins.data(), block_indices_begins.size(), meta.data() + off_bib);
+        std::copy_n(block_indices.data(), blocks, meta.data() + off_bi);
+    }
+
+    static event::ptr copy_decode_meta(primitive_inst& instance) {
+        const auto& im = instance.get_intermediates_memories();
+        auto& stream = instance.get_network().get_stream();
+        const auto& host = im[sdpa_ocl_utils::pa_decode_meta_host_buffer];
+        return im[sdpa_ocl_utils::pa_decode_meta_buffer]->copy_from(stream, *host, 0, 0, host->size(), false);
+    }
+
     event::ptr execute(const std::vector<event::ptr>& events, primitive_inst& instance) override {
         const auto& params = *instance.get_impl_params();
         const auto desc = params.typed_desc<paged_attention>();
@@ -2001,6 +2064,10 @@ public:
         assert(rt_params != nullptr);
         prepare_internal_buffers(static_cast<paged_attention_inst&>(instance), rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size);
         std::vector<event::ptr> res_event = events;
+        if (rt_params->stage == PagedAttentionStage::GENERATE && use_decode_device_meta(params)) {
+            fill_decode_meta(static_cast<paged_attention_inst&>(instance));
+            res_event.push_back(copy_decode_meta(instance));
+        }
         if (desc->write_kv_cache) {
             if (has_rotated_blocks) {
                 const auto& rotated_block_indices_input = params.get_input_layout(PagedAttentionInputIdx::ROTATED_BLOCK_INDICES);
@@ -2008,7 +2075,9 @@ public:
                     res_event = {execute_stage(res_event, instance, kv_cache_rotate)};
                 }
             }
-            res_event = {execute_stage(res_event, instance, kv_cache_update)};
+            const bool generate_meta =
+                rt_params->stage == PagedAttentionStage::GENERATE && use_decode_device_meta(params) && has_stage(kv_cache_update_generate);
+            res_event = {execute_stage(res_event, instance, generate_meta ? kv_cache_update_generate : kv_cache_update)};
         }
 
         if (rt_params->stage == PagedAttentionStage::PREFILL) {
@@ -2237,6 +2306,19 @@ public:
         const auto multi_tokens_mode = stage == PagedAttentionStage::MIXED;
         if (multi_tokens_mode && !use_sdpa_ocl) {
             internal_buffers.emplace_back(total_tokens, softmax_accumulator_type, lockable, not_shareable);  // 9
+        }
+
+        if (stage == PagedAttentionStage::GENERATE && use_decode_device_meta(params)) {
+            // PA_DEVICE_META: host staging (6) and its device copy (7), rounded up so that a growing block_indices does not
+            // reallocate them every 16 tokens.
+            const auto subsequences = params.get_input_layout(PagedAttentionInputIdx::PAST_LENS).get_partial_shape()[0].get_length();
+            const auto blocks = params.get_input_layout(PagedAttentionInputIdx::BLOCK_INDICES).get_partial_shape()[0].get_length();
+            const auto meta_ints = static_cast<int64_t>(sdpa_ocl_utils::pa_decode_meta_header) + 3 * subsequences + 2 + blocks;
+            const auto meta_bytes = ceil_div(meta_ints, static_cast<int64_t>(1024)) * 1024 * element_size;
+            OPENVINO_ASSERT(internal_buffers.size() == sdpa_ocl_utils::pa_decode_meta_host_buffer,
+                            "[GPU] Unexpected number of internal buffers before the Paged Attention decode metadata");
+            internal_buffers.emplace_back(meta_bytes, indexes_dt, lockable, not_shareable);  // 6: host
+            internal_buffers.emplace_back(meta_bytes, indexes_dt, false, not_shareable);     // 7: device
         }
 
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS

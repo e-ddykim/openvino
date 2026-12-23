@@ -522,6 +522,7 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     jit.make("V_HEAD_SIZE", desc->v_head_size);
 
     jit.make("IS_KV_COMPRESSED", c.compressed ? 1 : 0);
+    jit.make("PA_DEVICE_META", pa_decode_device_meta_allowed(params) ? 1 : 0);
     jit.make("IS_KV_U4", c.kv_u4 ? 1 : 0);
     jit.make("IS_KEY_BY_CHANNEL", c.by_channel ? 1 : 0);
     // Two values of the KEY input's precision, as paged_attention_opt.cpp derives it.
@@ -578,9 +579,13 @@ Arguments SDPAOclDecodeGenerator::get_arguments_desc(const RuntimeParams& params
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::QUERY});
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY_CACHE});
     args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE_CACHE});
-    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});
-    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});
-    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});
+    if (pa_decode_device_meta_allowed(params)) {
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, pa_decode_meta_buffer});  // PA_DEVICE_META
+    } else {
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::PAST_LENS});
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES});
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::BLOCK_INDICES_BEGINS});
+    }
     if (!desc->scale_val.has_value()) {
         args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SCALE});
     }
