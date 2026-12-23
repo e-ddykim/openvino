@@ -80,16 +80,22 @@ inline size_t align_up(size_t value, size_t alignment) {
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
-// PROTOTYPE (device PA metadata for GENERATE): the decode path's internal buffers (paged_attention_opt.cpp,
-// get_internal_buffer_descs()) are 0-2 the kv_cache_update block distribution, 3-5 the decode exp_sums / max_logits / tmp_out,
-// 6 the host staging and 7 the device copy of the subsequence metadata read by sdpa_ocl_decode and the single-token
-// finalization ("PA_DEVICE_META"). Layout (ints): header of 10, meta[1] = offset of past_lens, meta[2] = block_indices_begins,
-// meta[3] = block_indices; the other header ints are unused here.
+// PROTOTYPE (device PA metadata, "PA_DEVICE_META"): kernels read the subsequence metadata from one device buffer that
+// execute() fills from the PA inputs, which sit in USM host memory under GenAI (paged_attention_opt.cpp, get_internal_buffer_descs()):
+// - GENERATE: 0-2 the kv_cache_update block distribution, 3-5 the decode exp_sums / max_logits / tmp_out, 6 the host staging and
+//   7 the device copy, read by sdpa_ocl_decode, the single-token finalization and kv_cache_update;
+// - PREFILL / MIXED on sdpa_ocl (no scores output there): 0-2 the block distribution, 3 the sdpa_ocl block map, 4 the host staging
+//   and 5 the device copy, read by kv_cache_update.
+// Layout (ints): a header of 10 offsets, then the arrays. meta[0] = subsequence_begins, meta[1] = past_lens,
+// meta[2] = block_indices_begins, meta[3] = block_indices, meta[5] / meta[6] / meta[7] = the kv_cache_update block starts / ends /
+// subsequences (PREFILL / MIXED only); a header int of an array a stage does not carry is 0.
 constexpr uint32_t pa_decode_meta_host_buffer = 6;
 constexpr uint32_t pa_decode_meta_buffer = 7;
+constexpr uint32_t pa_prefill_meta_host_buffer = 4;
+constexpr uint32_t pa_prefill_meta_buffer = 5;
 constexpr size_t pa_decode_meta_header = 10;
-// Operations whose decode reads the metadata from the device copy: those sdpa_ocl_decode serves, minus adaptive R-KV, whose
-// extra internal buffers are indexed after the decode ones.
+// Operations that may read the metadata from the device copy (GENERATE: those sdpa_ocl_decode serves; PREFILL / MIXED: those
+// sdpa_ocl serves), minus adaptive R-KV, whose extra internal buffers are indexed after the stage's own.
 inline bool pa_decode_device_meta_allowed(const kernel_impl_params& params) {
     return !params.typed_desc<paged_attention>()->has_adaptive_rkv;
 }

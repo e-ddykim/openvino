@@ -556,16 +556,15 @@ KERNEL(pa_kv_cache_update)(
     const int is_prefill_stage
 ) {
 #if PA_DEVICE_META
-    // GENERATE-only variant (paged_attention_opt.cpp): the 2nd+ token branch reads past_lens, block_indices_begins and
-    // block_indices from the device copy of the subsequence metadata. The PREFILL branch below is compiled but never runs,
-    // so its arrays alias meta.
+    // The variants of paged_attention_opt.cpp that read the device copy of the subsequence metadata (header offsets in
+    // sdpa_ocl_utils.hpp). GENERATE does not carry the arrays only the 1st token branch reads: their offsets are 0.
+    const __global int* subsequence_begins = meta + meta[0];
     const __global int* past_lens = meta + meta[1];
     const __global int* block_indices_begins = meta + meta[2];
     const __global int* block_indices = meta + meta[3];
-    const __global int* subsequence_begins = meta;
-    const __global int* blocked_indexes_start = meta;
-    const __global int* blocked_indexes_end = meta;
-    const __global int* gws_seq_indexes_correspondence = meta;
+    const __global int* blocked_indexes_start = meta + meta[5];
+    const __global int* blocked_indexes_end = meta + meta[6];
+    const __global int* gws_seq_indexes_correspondence = meta + meta[7];
 #endif
     // If the the number of new tokens equals to the number of past_lens elements,
     // then it's the 2nd+ iteration
