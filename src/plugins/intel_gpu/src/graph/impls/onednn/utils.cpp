@@ -727,7 +727,8 @@ std::tuple<dnnl::memory::desc, dnnl::memory::desc, dnnl::memory::desc> get_conv_
                                                                                              cldnn::layout weights_layout,
                                                                                              cldnn::layout output_layout,
                                                                                              dnnl::memory::format_tag target_fmt,
-                                                                                              bool allow_submemory) {
+                                                                                              bool allow_submemory,
+                                                                                              bool* input_uses_submemory) {
     bool need_blocked = input_layout.format.is_blocked() || output_layout.format.is_blocked();
     bool is_grouped = format::is_grouped(weights_layout.format);
 
@@ -741,11 +742,15 @@ std::tuple<dnnl::memory::desc, dnnl::memory::desc, dnnl::memory::desc> get_conv_
         output_mdb.keep_rank();
     }
 
+    bool input_uses_submemory_value = false;
     dnnl::memory::desc input_desc;
-    if (allow_submemory) {
-        make_conv_input_memory_desc(input_mdb, input_layout, input_desc);
+    if (allow_submemory && !is_grouped) {
+        input_uses_submemory_value = make_conv_input_memory_desc(input_mdb, input_layout, input_desc);
     } else {
         input_desc = input_mdb.build();
+    }
+    if (input_uses_submemory) {
+        *input_uses_submemory = input_uses_submemory_value;
     }
     auto weights_desc = weights_mdb.build();
     auto output_desc = output_mdb.build();

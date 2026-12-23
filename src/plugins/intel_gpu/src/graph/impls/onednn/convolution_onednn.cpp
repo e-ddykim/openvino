@@ -55,7 +55,7 @@ static std::shared_ptr<dnnl::convolution_forward::primitive_desc> get_convolutio
         weights_layout.format = format::get_default_format(weights_layout.get_rank() + 1, true, true);
     }
 
-    auto [input_md, weights_md, output_md] = onednn::get_conv_memory_descs(input_layout, weights_layout, output_layout, tag_in_out);
+    auto [input_md, weights_md, output_md] = onednn::get_conv_memory_descs(input_layout, weights_layout, output_layout, tag_in_out, !grouped_weights);
 
     dnnl::memory::dims stride(prim->stride.begin(), prim->stride.end());
     dnnl::memory::dims dilation(prim->dilation.begin(), prim->dilation.end());
@@ -332,10 +332,13 @@ public:
 
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
 
+        const auto& load_prim = impl_params->typed_desc<convolution>();
+        const bool load_grouped_weights = format::is_grouped(impl_params->get_input_layout(1).format) || load_prim->grouped_weights_shape;
         auto [input_md, weights_md, output_md] = onednn::get_conv_memory_descs(impl_params->get_input_layout(0),
                                                                                 impl_params->get_input_layout(1),
                                                                                 impl_params->get_output_layout(),
-                                                                                dnnl::memory::format_tag::undef);
+                                                                                dnnl::memory::format_tag::undef,
+                                                                                !load_grouped_weights);
 
         dnnl::memory::dims strides;
         dnnl::memory::dims dilates;

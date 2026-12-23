@@ -83,10 +83,11 @@ std::tuple<dnnl::memory::desc, dnnl::memory::desc, dnnl::memory::desc> get_conv_
                                                                  cldnn::layout weights_layout,
                                                                  cldnn::layout output_layout,
                                                                  dnnl::memory::format_tag target_fmt = dnnl::memory::format_tag::undef,
-                                                                 bool allow_submemory = true);
+                                                                 bool allow_submemory = true,
+                                                                 bool* input_uses_submemory = nullptr);
 // Returns true when a static padded convolution input can be represented by
 // a oneDNN submemory descriptor without materializing a copy.
-bool can_use_onednn_conv_padding(const cldnn::layout& input_layout, bool keep_rank = false);
+[[nodiscard]] bool can_use_onednn_conv_padding(const cldnn::layout& input_layout, bool keep_rank = false);
 
 dnnl::algorithm convert_activation_func(cldnn::activation_func func);
 std::vector<std::vector<size_t>> get_candidate_orders(dnnl::memory::desc desc);

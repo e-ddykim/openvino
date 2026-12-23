@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <stdexcept>
 #include <vector>
 
@@ -40,7 +41,7 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
         if (!input.is_in_data_flow() || input.is_constant()) {
             continue;
         }
-        if (input.get_output_layout().data_padding) {
+        if (node.get_input_layout(idx).data_padding) {
             has_paddings = true;
             break;
         }
@@ -90,17 +91,27 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                 }
 
                 bool use_conv_padding_view = false;
+                bool remove_feature_padding = false;
 #ifdef ENABLE_ONEDNN_FOR_GPU
-                if ((spatial_padding || batch_padding) && node.is_type<convolution>() && has_in_place_concat_user(input) &&
+                // Convolution-only view: other oneDNN readers keep the existing reorder path.
+                // Only the convolution data input is protected by the input descriptor view.
+                // Fused post-op operands are bound without an offset, so they must keep
+                // the existing reorder path even when the data input uses a view.
+                if (idx == 0 && node.is_type<convolution>() &&
                     node.get_preferred_impl_type() == impl_types::onednn && !in_layout.is_dynamic() && !in_padding.is_dynamic()) {
                     const auto& conv = node.as<convolution>();
                     const bool grouped_weights = format::is_grouped(node.get_input_layout(1).format) || conv.get_primitive()->grouped_weights_shape;
-                    // Grouped-weight rank/format adjustment happens later in convolution_onednn.
-                    // Keep that path unchanged here to avoid approving a different descriptor rank.
-                    if (!grouped_weights) {
-                        const bool keep_rank = in_layout.format.is_blocked() || node.get_output_layout(false).format.is_blocked();
-                        use_conv_padding_view = onednn::can_use_onednn_conv_padding(in_layout, keep_rank);
+                    try {
+                        dnnl::memory::desc input_desc, weights_desc, output_desc;
+                        bool input_uses_submemory = false;
+                        std::tie(input_desc, weights_desc, output_desc) = onednn::get_conv_memory_descs(
+                            in_layout, node.get_input_layout(1), node.get_output_layout(false),
+                            dnnl::memory::format_tag::undef, !grouped_weights, &input_uses_submemory);
+                        use_conv_padding_view = input_uses_submemory;
+                    } catch (const std::exception&) {
+                        use_conv_padding_view = false;
                     }
+                    remove_feature_padding = feature_padding && !use_conv_padding_view;
                 }
 #endif
                 if (use_conv_padding_view) {
@@ -108,11 +119,13 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                     continue;
                 }
 
-                if (spatial_padding || batch_padding) {
+                if (spatial_padding || batch_padding || remove_feature_padding) {
                     cldnn::layout layout_wo_padding = in_layout;
                     layout_wo_padding.data_padding = cldnn::padding{};
-                    layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
-                    layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
+                    if (!remove_feature_padding) {
+                        layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
+                        layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
+                    }
                     // F7: an in-place concat predecessor's padding positions it inside the concat buffer (set earlier by
                     // prepare_buffer_fusing); clearing it would make the predecessor write at the wrong offsets and corrupt the
                     // concat output. Give this node an unpadded copy instead, exactly as for non-reorder inputs.
@@ -120,7 +133,8 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
                     } else {
-                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id(), input.id(), layout_wo_padding);
+                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id() + "_" + std::to_string(idx),
+                                                                     input_info(input.id(), port), layout_wo_padding);
                         auto& new_reorder_node = p.get_or_create(new_reorder);
                         p.add_intermediate(new_reorder_node, node, idx);
                         new_reorder_node.recalc_output_layouts(false);

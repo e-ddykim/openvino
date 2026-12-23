@@ -550,6 +550,26 @@ TEST_F(test_layout_to_memory_desc, conv_padded_input_non_default_format) {
     EXPECT_EQ(input_desc.get_strides(), (dnnl::memory::dims{272, 1, 68, 17}));
     EXPECT_EQ(get_offset(byxf, input_desc), 0);
     EXPECT_TRUE(can_use_onednn_conv_padding(byxf));
+
+    layout byxf16 = byxf;
+    byxf16.data_padding = padding{{0, 16, 0, 0}, {0, 0, 0, 0}};
+    auto [input_desc16, weights_desc16, output_desc16] =
+        get_conv_memory_descs(byxf16, weights, output, dnnl::memory::format_tag::undef);
+    EXPECT_EQ(input_desc16.get_submemory_offset(), byxf16.get_linear_offset());
+    EXPECT_EQ(input_desc16.get_strides(), (dnnl::memory::dims{512, 1, 128, 32}));
+    EXPECT_TRUE(can_use_onednn_conv_padding(byxf16));
+}
+
+TEST_F(test_layout_to_memory_desc, conv_padded_input_grouped_weights_uses_dense_descriptor) {
+    layout input = layout{ov::PartialShape{2, 16, 4, 4}, data_types::f16, format::bfyx};
+    input.data_padding = padding{{0, 16, 0, 0}, {0, 0, 0, 0}};
+    layout weights = layout{ov::PartialShape{2, 8, 8, 1, 1}, data_types::f16, format::goiyx};
+    layout output = input;
+    output.data_padding = padding{};
+
+    auto [input_desc, weights_desc, output_desc] = get_conv_memory_descs(input, weights, output, dnnl::memory::format_tag::undef);
+    EXPECT_EQ(input_desc.get_submemory_offset(), 0);
+    EXPECT_EQ(input_desc.get_strides(), (dnnl::memory::dims{256, 16, 4, 1}));
 }
 
 TEST_F(test_layout_to_memory_desc, quantize_use_default) {
